@@ -64,17 +64,6 @@ class HealthConnectService {
     }
   }
 
-  /// The raw status enum — exposed for diagnostics so the UI can surface
-  /// a "Update Health Connect from Play Store" hint when needed.
-  Future<HealthConnectSdkStatus?> rawStatus() async {
-    try {
-      await _configure();
-      return await _health.getHealthConnectSdkStatus();
-    } catch (_) {
-      return null;
-    }
-  }
-
   /// Routes the user to the Play Store listing for Health Connect so
   /// they can install or update it. Uses the plugin's built-in helper
   /// when present, falling back silently.
@@ -122,6 +111,12 @@ class HealthConnectService {
       }
       return false;
     }
+  }
+
+  /// Gives up access. Android applies it once the app is next restarted.
+  Future<void> disconnect() async {
+    await _configure();
+    await _health.revokePermissions();
   }
 
   /// Total step count for the calendar day containing [day] in local time.

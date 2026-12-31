@@ -7,6 +7,7 @@ class UserModel {
   final String email;
   final String? displayName;
   final String? photoURL;
+  final String? bio;
   final DateTime createdAt;
   final DateTime updatedAt;
 
@@ -35,6 +36,7 @@ class UserModel {
     required this.email,
     this.displayName,
     this.photoURL,
+    this.bio,
     required this.createdAt,
     required this.updatedAt,
     this.calorieGoal = AppConfig.defaultCalorieGoal,
@@ -58,6 +60,7 @@ class UserModel {
       'email': email,
       'displayName': displayName,
       'photoURL': photoURL,
+      'bio': ?bio,
       'createdAt': createdAt.toIso8601String(),
       'updatedAt': updatedAt.toIso8601String(),
       'calorieGoal': calorieGoal,
@@ -81,7 +84,8 @@ class UserModel {
       uid: map['uid'] ?? '',
       email: map['email'] ?? '',
       displayName: map['displayName'],
-      photoURL: map['photoURL'],
+      photoURL: map['profileImageUrl'] ?? map['photoURL'],
+      bio: map['bio'],
       createdAt: _parseDateTime(map['createdAt']),
       updatedAt: _parseDateTime(map['updatedAt']),
       calorieGoal:
@@ -134,6 +138,7 @@ class UserModel {
       email: email,
       displayName: displayName ?? this.displayName,
       photoURL: photoURL ?? this.photoURL,
+      bio: bio,
       createdAt: createdAt,
       updatedAt: DateTime.now(),
       calorieGoal: calorieGoal ?? this.calorieGoal,
@@ -158,6 +163,7 @@ class UserModel {
       email: email,
       displayName: displayName,
       photoURL: photoURL,
+      bio: bio,
       currentWeight: currentWeight ?? AppConfig.defaultWeight,
       targetWeight: targetWeight ?? AppConfig.defaultTargetWeight,
       height: height ?? AppConfig.defaultHeight,
@@ -174,6 +180,7 @@ class UserModel {
       email: profile.email,
       displayName: profile.displayName,
       photoURL: profile.photoURL,
+      bio: profile.bio,
       currentWeight: profile.currentWeight,
       targetWeight: profile.targetWeight,
       height: profile.height,

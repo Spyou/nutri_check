@@ -1,36 +1,22 @@
-import '../entities/daily_intake.dart';
-import '../entities/meal_entry.dart';
 import '../../core/utils/result.dart';
+import '../entities/daily_intake.dart';
 
 abstract class NutritionRepository {
   Future<Result<DailyIntake>> getDailyIntake(String userId, DateTime date);
-  Future<Result<List<DailyIntake>>> getWeeklyIntake(
+  Future<Result<List<DailyIntake>>> getIntakeBetween(
     String userId,
-    DateTime startDate,
-  );
-  Future<Result<List<DailyIntake>>> getMonthlyIntake(
-    String userId,
-    DateTime month,
+    DateTime start,
+    DateTime end,
   );
   Stream<DailyIntake> watchDailyIntake(String userId, DateTime date);
   Future<Result<void>> saveDailyIntake(DailyIntake intake);
-  Future<Result<void>> addMeal(String userId, DateTime date, MealEntry meal);
-  Future<Result<void>> updateMeal(
+
+  /// Reads the saved day, applies [change] and saves it. Every edit to a day
+  /// goes through here. Returns the day as it was before, for undo.
+  Future<Result<DailyIntake>> editDay(
     String userId,
     DateTime date,
-    int mealIndex,
-    MealEntry meal,
-  );
-  Future<Result<void>> deleteMeal(String userId, DateTime date, String mealId);
-  Future<Result<void>> updateWaterIntake(
-    String userId,
-    DateTime date,
-    double glasses,
-  );
-  Future<Result<void>> updateWeight(
-    String userId,
-    DateTime date,
-    double weight,
+    DailyIntake Function(DailyIntake) change,
   );
   Future<Result<void>> clearAllMeals(String userId);
 }

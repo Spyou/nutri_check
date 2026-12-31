@@ -98,6 +98,8 @@ class MealEntryModel {
   final String id;
   final String name;
   final MealType type;
+  final double servings;
+  final double? servingGrams;
   final String time;
   final double calories;
   final double proteins;
@@ -114,6 +116,8 @@ class MealEntryModel {
     required this.id,
     required this.name,
     required this.type,
+    this.servings = 1,
+    this.servingGrams,
     required this.time,
     required this.calories,
     required this.proteins,
@@ -132,6 +136,8 @@ class MealEntryModel {
       'id': id,
       'name': name,
       'type': type.name,
+      'servings': servings,
+      'servingGrams': servingGrams,
       'time': time,
       'calories': calories,
       'proteins': proteins,
@@ -151,6 +157,8 @@ class MealEntryModel {
       id: map['id'] ?? '',
       name: map['name'] ?? '',
       type: MealTypeX.fromString(map['type'] ?? 'snack'),
+      servings: map['servings']?.toDouble() ?? 1,
+      servingGrams: map['servingGrams']?.toDouble(),
       time: map['time'] ?? '',
       calories: map['calories']?.toDouble() ?? 0,
       proteins: map['proteins']?.toDouble() ?? 0,
@@ -170,6 +178,8 @@ class MealEntryModel {
       id: id,
       name: name,
       type: type,
+      servings: servings,
+      servingGrams: servingGrams,
       calories: calories,
       proteins: proteins,
       carbs: carbs,
@@ -189,6 +199,8 @@ class MealEntryModel {
       id: meal.id,
       name: meal.name,
       type: meal.type,
+      servings: meal.servings,
+      servingGrams: meal.servingGrams,
       time: meal.timestamp.toIso8601String(),
       calories: meal.calories,
       proteins: meal.proteins,

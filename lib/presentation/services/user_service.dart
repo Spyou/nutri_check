@@ -34,40 +34,16 @@ class UserService {
     }
   }
 
-  Future<void> updateUserData(UserModel user) async {
-    try {
-      await _firestore
+  /// Writes only [fields]. Saving a whole cached model here would overwrite
+  /// newer values, such as weight, with old or empty ones.
+  Future<void> updateUserFields(String uid, Map<String, dynamic> fields) =>
+      _firestore
           .collection(usersCollection)
-          .doc(user.uid)
-          .set(user.toMap(), SetOptions(merge: true));
-    } catch (e) {
-      throw Exception('Error updating user data: $e');
-    }
-  }
-
-  /// Merge-writes `onboardingComplete: true` directly onto the user
-  /// doc. Used when the in-memory UserModel isn't available yet but we
-  /// still need to persist the onboarding flag (e.g., onboarding finishes
-  /// before the auth listener has hydrated the cached model).
-  Future<void> setOnboardingComplete(String uid) async {
-    try {
-      await _firestore.collection(usersCollection).doc(uid).set(
-        {
-          'onboardingComplete': true,
-          'updatedAt': DateTime.now().toIso8601String(),
-        },
-        SetOptions(merge: true),
-      );
-    } catch (e) {
-      throw Exception('Error setting onboarding complete: $e');
-    }
-  }
-
-  Future<void> deleteUserData(String uid) async {
-    try {
-      await _firestore.collection(usersCollection).doc(uid).delete();
-    } catch (e) {
-      throw Exception('Error deleting user data: $e');
-    }
-  }
+          .doc(uid)
+          .set({
+            ...fields,
+            'updatedAt': DateTime.now().toIso8601String(),
+          }, SetOptions(merge: true))
+          // Offline it is kept and sent later; don't wait for that.
+          .timeout(const Duration(seconds: 3), onTimeout: () {});
 }

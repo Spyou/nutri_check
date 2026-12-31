@@ -71,21 +71,12 @@ class FirebaseDataSource {
       await _firestore
           .collection(collection)
           .doc(docId)
-          .set(data, SetOptions(merge: true));
+          .set(data, SetOptions(merge: true))
+          // Offline, Firestore keeps the write and only confirms once back
+          // online, so don't wait for that.
+          .timeout(const Duration(seconds: 3), onTimeout: () {});
     } catch (e) {
       throw ServerException('Failed to save document: $e');
-    }
-  }
-
-  Future<void> updateDocument(
-    String collection,
-    String docId,
-    Map<String, dynamic> data,
-  ) async {
-    try {
-      await _firestore.collection(collection).doc(docId).update(data);
-    } catch (e) {
-      throw ServerException('Failed to update document: $e');
     }
   }
 
@@ -116,24 +107,4 @@ class FirebaseDataSource {
     }
   }
 
-  Future<void> batchDeleteMultiple(
-    List<(String collection, String docId)> items,
-  ) async {
-    const int batchSize = 500;
-    for (var i = 0; i < items.length; i += batchSize) {
-      final batch = _firestore.batch();
-      final chunk = items.sublist(
-        i,
-        i + batchSize > items.length ? items.length : i + batchSize,
-      );
-      for (final (collection, docId) in chunk) {
-        batch.delete(_firestore.collection(collection).doc(docId));
-      }
-      await batch.commit();
-    }
-  }
-
-  String generateDocId(String collection) {
-    return _firestore.collection(collection).doc().id;
-  }
 }

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:google_sign_in/google_sign_in.dart';
 import 'package:nutri_check/core/services/cloudinary_service.dart';
 import 'package:nutri_check/core/services/health_connect_service.dart';
 import 'package:flutter/foundation.dart';
@@ -14,10 +15,14 @@ import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:nutri_check/core/utils/components/custom_flushbar.dart';
+import 'package:nutri_check/core/errors/failures.dart';
+import 'package:nutri_check/core/utils/say.dart';
+import 'package:nutri_check/core/services/meal_photo_service.dart';
 import 'package:nutri_check/domain/entities/user_profile.dart';
+import 'package:nutri_check/domain/usecases/current_streak.dart';
 import 'package:nutri_check/presentation/pages/auth/login_page.dart';
-import 'package:nutri_check/presentation/services/firebase_notification_service.dart';
+import 'package:nutri_check/data/mappers/nutrition_mapper.dart';
+import 'package:nutri_check/presentation/services/reminder_service.dart';
 import 'package:nutri_check/domain/repositories/user_repository.dart';
 import 'package:nutri_check/domain/repositories/nutrition_repository.dart';
 import 'package:nutri_check/domain/repositories/preferences_repository.dart';
@@ -58,29 +63,21 @@ class ProfileController extends GetxController {
   // represents app engagement, not exercise intensity.
   var activityLevelChoice = 'moderate'.obs;
 
-  var notificationsEnabled = true.obs;
-  var darkModeEnabled = false.obs;
-  var weeklyReportsEnabled = true.obs;
-  var dataBackupEnabled = true.obs;
-  var reminderEnabled = true.obs;
-  var unitSystem = 'Metric'.obs;
 
   var totalMealsLogged = 0.obs;
   var totalCaloriesConsumed = 0.0.obs;
   var streakDays = 0.obs;
-  var weeklyCalories = <double>[].obs;
+  var bestStreakDays = 0.obs;
 
   /// Rolling weight history (most-recent-last), populated from local
   /// `weight_history` storage entries shaped as `"YYYY-MM-DD:weight"`.
   /// Shape: `RxList<double>` capped at 30 entries (one per day).
   /// Consumers that need date-stamped pairs should read `storage.read('weight_history')`
   /// directly and split each entry on `:` -> `[dateString, weightString]`.
-  var monthlyWeight = <double>[].obs;
   var totalDaysTracked = 0.obs;
 
   var isSaving = false.obs;
   var isUploadingImage = false.obs;
-  var isSyncing = false.obs;
   var isExporting = false.obs;
 
   // Health Connect mirror state. `healthAvailable` distinguishes "device
@@ -93,12 +90,6 @@ class ProfileController extends GetxController {
   final RxnDouble healthLatestWeightKg = RxnDouble();
   final RxBool isSyncingHealth = false.obs;
 
-  final nameController = TextEditingController();
-  final bioController = TextEditingController();
-  final weightController = TextEditingController();
-  final targetController = TextEditingController();
-  final heightController = TextEditingController();
-  final ageController = TextEditingController();
 
   final ImagePicker _picker = ImagePicker();
   final storage = GetStorage();
@@ -161,14 +152,10 @@ class ProfileController extends GetxController {
     },
   ];
 
-  var lastLoginDate = DateTime.now().obs;
   var profileCompleteness = 0.0.obs;
   // Human-readable list of profile fields the user has not yet filled in.
   // The UI may surface these as a checklist when completeness < 100%.
   final RxList<String> missingProfileFields = <String>[].obs;
-  var totalDataPoints = 0.obs;
-  var averageCaloriesPerDay = 0.0.obs;
-  var averageMealsPerDay = 0.0.obs;
 
   final List<Worker> _workers = [];
   UserProfile? _cachedProfile;
@@ -184,7 +171,6 @@ class ProfileController extends GetxController {
     for (final worker in _workers) {
       worker.dispose();
     }
-    _disposeControllers();
     super.onClose();
   }
 
@@ -260,6 +246,19 @@ class ProfileController extends GetxController {
     return granted;
   }
 
+  Future<void> disconnectHealth() async {
+    try {
+      await HealthConnectService.instance.disconnect();
+      healthConnected.value = false;
+      healthStepsToday.value = 0;
+      healthActiveCaloriesToday.value = 0;
+      healthLatestWeightKg.value = null;
+    } catch (e) {
+      if (kDebugMode) print('disconnectHealth error: $e');
+      say('Could not disconnect. Remove access in Health Connect.');
+    }
+  }
+
   /// Opens the Play Store to install or update the Health Connect app.
   /// Used when [healthAvailable] is false — the device might be missing
   /// the provider entirely or running an outdated build.
@@ -283,13 +282,13 @@ class ProfileController extends GetxController {
       ever<int>(totalMealsLogged, (_) => _checkAchievements()),
       ever<int>(streakDays, (_) => _checkAchievements()),
       ever<double>(currentWeight, (_) => _checkAchievements()),
-      ever<List<double>>(monthlyWeight, (_) => _checkAchievements()),
+      ever(weightLog, (_) => _checkAchievements()),
     ]);
     try {
       if (Get.isRegistered<NutritionController>()) {
         final nc = Get.find<NutritionController>();
-        _workers.add(ever<double>(
-          nc.totalCalories,
+        _workers.add(ever(
+          nc.day,
           (_) => _checkCalorieGoalHit(),
         ));
       }
@@ -330,7 +329,8 @@ class ProfileController extends GetxController {
   void _checkCalorieGoalHit() {
     if (!Get.isRegistered<NutritionController>()) return;
     final nc = Get.find<NutritionController>();
-    final consumed = nc.totalCalories.value;
+    if (!nc.isShowingToday) return;
+    final consumed = nc.day.value.totalCalories;
     final goal = nc.calorieGoal.value;
     if (goal <= 0) return;
     final ratio = consumed / goal;
@@ -359,10 +359,7 @@ class ProfileController extends GetxController {
       for (final key in newlyUnlocked.take(2)) {
         final def = _catalog.firstWhere((e) => e['key'] == key);
         HapticFeedback.mediumImpact();
-        CustomThemeFlushbar.show(
-          title: 'Achievement unlocked',
-          message: '${def['title']} — ${def['description']}',
-        );
+        say('${def['title']} — ${def['description']}');
       }
     }
     _refreshAchievementsList();
@@ -387,7 +384,7 @@ class ProfileController extends GetxController {
       case 'goal_hit_week':
         return _hasGoalHitWeek(goalHitDays.toList()..sort());
       case 'weight_logged':
-        return monthlyWeight.isNotEmpty;
+        return weightLog.isNotEmpty;
       default:
         return false;
     }
@@ -449,7 +446,7 @@ class ProfileController extends GetxController {
       case 'goal_hit_week':
         return {'current': 0, 'max': 5};
       case 'weight_logged':
-        return {'current': monthlyWeight.isEmpty ? 0 : 1, 'max': 1};
+        return {'current': weightLog.isEmpty ? 0 : 1, 'max': 1};
       default:
         return {'current': 0, 'max': 1};
     }
@@ -478,201 +475,134 @@ class ProfileController extends GetxController {
     }
   }
 
+  /// Weight by day, oldest first. Kept on the phone and on the saved day, so
+  /// it survives signing out.
+  final weightLog = <DateTime, double>{}.obs;
+
   Future<void> updateWeight(double kg) async {
-    try {
-      if (kg <= 0 || kg > 1000) {
-        throw Exception('Weight must be between 1 and 1000 kg');
-      }
-      final oldWeight = currentWeight.value;
-      currentWeight.value = kg;
-      weightController.text = kg.toString();
-      await _syncWeightWithNutrition(oldWeight, kg);
-    } catch (e) {
-      if (kDebugMode) {
-        print('Error updating weight: $e');
-      }
-      CustomThemeFlushbar.show(
-        title: 'Update Failed',
-        message: 'Failed to update weight: ${e.toString()}',
-      );
-    }
+    currentWeight.value = kg;
+    _logWeight(kg);
+    Get.find<NutritionController>().saveWeight(kg);
+    await storage.write('user_weight', kg);
+    await _saveWeightToRepo(kg);
   }
+
+  void _logWeight(double kg) {
+    final now = DateTime.now();
+    _mergeWeights({DateTime(now.year, now.month, now.day): kg});
+  }
+
+  /// Adds [weights], replacing any on the same day.
+  void _mergeWeights(Map<DateTime, double> weights) {
+    final all = {...weightLog, ...weights};
+    final days = all.keys.toList()..sort();
+    weightLog.assignAll({for (final d in days) d: all[d]!});
+    storage.write('weight_history', [
+      for (final e in weightLog.entries)
+        '${DateFormat('yyyy-MM-dd').format(e.key)}:${e.value}',
+    ]);
+  }
+
+  void _loadWeightHistory() {
+    final raw = storage.read('weight_history');
+    if (raw is! List) return;
+    weightLog.assignAll({
+      for (final entry in raw.map((e) => e.toString().split(':')))
+        if (entry.length == 2 &&
+            DateTime.tryParse(entry[0]) != null &&
+            double.tryParse(entry[1]) != null)
+          DateTime.parse(entry[0]): double.parse(entry[1]),
+    });
+  }
+
+  /// Meals and kcal per logged day. The single source for every lifetime
+  /// stat, so streak, totals and achievements can't disagree.
+  // One-year window; use a stored counter if lifetime totals matter
+  final Map<DateTime, ({int meals, double kcal})> _loggedDays = {};
+  String? _loggedDaysUid;
 
   void _setupNutritionListeners() {
-    try {
-      final nutritionController = Get.find<NutritionController>();
-
-      _workers.addAll([
-        ever(nutritionController.todayMeals, (_) => _calculateStats()),
-        ever(nutritionController.totalCalories, (_) => _calculateStats()),
-        ever(nutritionController.viewMode, (_) => _calculateStats()),
-      ]);
-
-      _calculateStats();
-    } catch (e) {
-      Future.delayed(const Duration(seconds: 2), () {
-        try {
-          final nutritionController = Get.find<NutritionController>();
-          _workers.addAll([
-            ever(nutritionController.todayMeals, (_) => _calculateStats()),
-            ever(nutritionController.totalCalories, (_) => _calculateStats()),
-            ever(nutritionController.viewMode, (_) => _calculateStats()),
-          ]);
-          _calculateStats();
-        } catch (e) {
-          if (kDebugMode) {
-            print('Failed nutrition listeners: $e');
-          }
-        }
-      });
-    }
+    final nutrition = Get.find<NutritionController>();
+    _workers.add(ever(nutrition.day, (_) => _onDayMealsChanged()));
+    unawaited(_loadLoggedDays());
   }
 
-  Future<void> _calculateStats() async {
-    try {
-      final nutritionController = Get.find<NutritionController>();
-
-      if (kDebugMode) {
-        print('ProfileController: Calculating stats...');
-      }
-
-      // Bump (never decrease) the lifetime meal count using today's live
-      // count. The exact lifetime value comes from `_loadNutritionStats`
-      // (Firestore monthly intake aggregate); this ensures the count
-      // ratchets up immediately when a meal is added so reactive
-      // workers (e.g. achievement evaluation) can fire on the change.
-      final todayCount = nutritionController.todayMeals.length;
-      if (todayCount > totalMealsLogged.value) {
-        totalMealsLogged.value = todayCount;
-      }
-      totalCaloriesConsumed.value = nutritionController.totalCalories.value;
-
-      await _calculateStreakDays();
-      _calculateAdditionalStats();
-
-      if (kDebugMode) {
-        print(
-          'ProfileController: Stats updated - Meals: ${totalMealsLogged.value}, Calories: ${totalCaloriesConsumed.value.toInt()}, Streak: ${streakDays.value}',
-        );
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        print('ProfileController: Error calculating stats: $e');
-      }
-    }
+  Future<void> _onDayMealsChanged() async {
+    final uid = Get.find<AuthController>().user?.uid;
+    if (uid == null) return;
+    if (_loggedDaysUid != uid) await _loadLoggedDays();
+    _recordShownDay();
+    _applyStats();
   }
 
-  Future<void> _calculateStreakDays() async {
-    try {
-      final authController = Get.find<AuthController>();
-
-      final user = authController.user;
-      if (user == null) {
-        streakDays.value = 0;
-        return;
-      }
-
-      final uid = user.uid;
-      final now = DateTime.now();
-      final result = await _nutritionRepository.getMonthlyIntake(uid, now);
-
-      final dateKeys = <String>{};
-
-      result.fold(
-        onSuccess: (intakes) {
-          for (final intake in intakes) {
-            if (intake.meals.isNotEmpty) {
-              dateKeys.add(_formatDate(intake.date));
-            }
-          }
-        },
-        onFailure: (_) {},
+  /// Overlays the day currently shown, which is live, on the loaded history.
+  void _recordShownDay() {
+    final nutrition = Get.find<NutritionController>();
+    final shown = nutrition.day.value;
+    final day = nutrition.selectedDate.value;
+    if (shown.meals.isNotEmpty) {
+      _loggedDays[day] = (
+        meals: shown.meals.length,
+        kcal: shown.totalCalories,
       );
-
-      int streak = 0;
-      for (int i = 0; i < 30; i++) {
-        final checkDate = now.subtract(Duration(days: i));
-        final dateString = _formatDate(checkDate);
-
-        if (dateKeys.contains(dateString)) {
-          streak++;
-        } else if (i > 0) {
-          break;
-        }
-      }
-
-      streakDays.value = streak;
-      if (kDebugMode) {
-        print('Calculated streak: $streak days');
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        print('Error calculating streak: $e');
-      }
-      streakDays.value = 0;
+    } else if (shown.id.isNotEmpty) {
+      // No id means the day is still loading, not that it is empty.
+      _loggedDays.remove(day);
     }
   }
 
-  void _calculateAdditionalStats() {
-    try {
-      final nutritionController = Get.find<NutritionController>();
+  Future<void> _loadLoggedDays() async {
+    final uid = Get.find<AuthController>().user?.uid;
+    if (uid == null) return;
+    final now = DateTime.now();
+    final result = await _nutritionRepository.getIntakeBetween(
+      uid,
+      DateTime(now.year - 1, now.month, now.day),
+      DateTime(now.year, now.month, now.day + 1),
+    );
+    result.fold(
+      onSuccess: (intakes) {
+        _loggedDays
+          ..clear()
+          ..addEntries([
+            for (final i in intakes)
+              if (i.meals.isNotEmpty)
+                MapEntry(
+                  DateTime(i.date.year, i.date.month, i.date.day),
+                  (meals: i.meals.length, kcal: i.totalCalories),
+                ),
+          ]);
+        _loggedDaysUid = uid;
+        _mergeWeights({
+          for (final i in intakes)
+            if (i.weight > 0)
+              DateTime(i.date.year, i.date.month, i.date.day): i.weight,
+          // What this phone recorded wins.
+          ...weightLog,
+        });
+        _applyStats();
+      },
+      onFailure: (failure) {
+        if (kDebugMode) print('Error loading stats: ${failure.message}');
+      },
+    );
+  }
 
-      switch (nutritionController.viewMode.value) {
-        case 'weekly':
-          final weeklyStats = nutritionController.weeklyStats;
-          final daysWithData = weeklyStats['daysWithData'] ?? 1;
-          averageCaloriesPerDay.value =
-              weeklyStats['averageCalories'] ?? 0.0;
-          averageMealsPerDay.value = daysWithData > 0
-              ? (weeklyStats['totalMeals'] ?? 0) / daysWithData.toDouble()
-              : 0.0;
-          totalDaysTracked.value = daysWithData;
-          break;
-
-        case 'monthly':
-          final monthlyStats = nutritionController.monthlyStats;
-          final daysWithData = monthlyStats['daysWithData'] ?? 1;
-          averageCaloriesPerDay.value =
-              monthlyStats['averageCalories'] ?? 0.0;
-          averageMealsPerDay.value = daysWithData > 0
-              ? (monthlyStats['totalMeals'] ?? 0) / daysWithData.toDouble()
-              : 0.0;
-          totalDaysTracked.value = daysWithData;
-          break;
-
-        default:
-          averageCaloriesPerDay.value =
-              nutritionController.totalCalories.value;
-          averageMealsPerDay.value =
-              nutritionController.todayMeals.length.toDouble();
-          totalDaysTracked.value = 1;
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        print('Error calculating additional stats: $e');
-      }
-    }
+  void _applyStats() {
+    totalMealsLogged.value =
+        _loggedDays.values.fold(0, (sum, d) => sum + d.meals);
+    totalCaloriesConsumed.value =
+        _loggedDays.values.fold(0.0, (sum, d) => sum + d.kcal);
+    totalDaysTracked.value = _loggedDays.length;
+    streakDays.value = currentStreak(_loggedDays.keys, DateTime.now());
+    bestStreakDays.value = bestStreak(_loggedDays.keys);
   }
 
   Future<void> refreshStats() async {
     if (kDebugMode) {
       print('ProfileController: Manual stats refresh');
     }
-    await _calculateStats();
-  }
-
-  String get formattedTotalCalories {
-    if (totalCaloriesConsumed.value >= 1000) {
-      return '${(totalCaloriesConsumed.value / 1000).toStringAsFixed(1)}k';
-    }
-    return totalCaloriesConsumed.value.toInt().toString();
-  }
-
-  String get formattedAverageCalories {
-    if (averageCaloriesPerDay.value >= 1000) {
-      return '${(averageCaloriesPerDay.value / 1000).toStringAsFixed(1)}k';
-    }
-    return averageCaloriesPerDay.value.toInt().toString();
+    await _loadLoggedDays();
   }
 
   Future<void> _loadCachedData() async {
@@ -739,11 +669,12 @@ class ProfileController extends GetxController {
     streakDays.value = 0;
     totalDaysTracked.value = 0;
     profileCompleteness.value = 0;
-    monthlyWeight.clear();
+    weightLog.clear();
     achievementUnlocks.clear();
     goalHitDays.clear();
     achievements.clear();
-    weeklyCalories.clear();
+    _loggedDays.clear();
+    _loggedDaysUid = null;
     _cachedProfile = null;
   }
 
@@ -763,7 +694,9 @@ class ProfileController extends GetxController {
 
       await _extractUserAuthData(user);
       await _loadProfileFromRepo(user.uid);
-      await _loadPreferences(user.uid);
+      final activity = authController.userModel?.activityLevel ??
+          storage.read('activity_level');
+      if (activity is String) activityLevelChoice.value = activity;
 
       // Belt-and-suspenders: if after all that the displayed name is
       // still empty or the placeholder, but AuthController's cached
@@ -778,9 +711,6 @@ class ProfileController extends GetxController {
         }
       }
 
-      _updateControllers();
-
-      await _syncWeightWithNutrition(70.0, currentWeight.value);
     } catch (e) {
       if (kDebugMode) {
         print('Error loading profile: $e');
@@ -838,7 +768,10 @@ class ProfileController extends GetxController {
           _cachedProfile = profile;
           _applyProfileToObservables(profile);
         },
-        onFailure: (_) async {
+        onFailure: (failure) async {
+          // Any other failure, such as no connection, must not replace the
+          // saved profile with defaults.
+          if (failure is! NotFoundFailure) return;
           if (kDebugMode) {
             print('No profile found, creating default');
           }
@@ -850,6 +783,14 @@ class ProfileController extends GetxController {
         print('Profile load error: $e');
       }
     }
+  }
+
+  /// The profile to build a change on. Fails when it can't be loaded, because
+  /// saving a blank one would replace the real height, age and target.
+  Future<UserProfile> _savedProfile(String uid) async {
+    if (_cachedProfile == null) await _loadProfileFromRepo(uid);
+    return _cachedProfile ??
+        (throw Exception('Check your connection and try again.'));
   }
 
   void _applyProfileToObservables(UserProfile profile) {
@@ -901,48 +842,9 @@ class ProfileController extends GetxController {
     }
   }
 
-  Future<void> _loadPreferences(String uid) async {
-    try {
-      final result = await _preferencesRepository.getPreferences(uid);
-
-      if (result.isSuccess) {
-        final settings = result.value.settings;
-        if (settings['notificationsEnabled'] is bool) {
-          notificationsEnabled.value = settings['notificationsEnabled'];
-        }
-        if (settings['darkModeEnabled'] is bool) {
-          darkModeEnabled.value = settings['darkModeEnabled'];
-        }
-        if (settings['weeklyReportsEnabled'] is bool) {
-          weeklyReportsEnabled.value = settings['weeklyReportsEnabled'];
-        }
-        if (settings['dataBackupEnabled'] is bool) {
-          dataBackupEnabled.value = settings['dataBackupEnabled'];
-        }
-        if (settings['reminderEnabled'] is bool) {
-          reminderEnabled.value = settings['reminderEnabled'];
-        }
-        if (settings['unitSystem'] is String) {
-          unitSystem.value = settings['unitSystem'];
-        }
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        print('Error loading preferences: $e');
-      }
-    }
-  }
-
   void _setupReactiveListeners() {
     _workers.addAll([
-      ever(currentWeight, (double weight) async {
-        await _saveWeightPersistently(weight);
-        await _updateWeightHistory(weight);
-        _calculateProfileCompleteness();
-      }),
-      ever(notificationsEnabled, (_) => _saveSettingsLocally()),
-      ever(darkModeEnabled, (_) => _saveSettingsLocally()),
-      ever(weeklyReportsEnabled, (_) => _saveSettingsLocally()),
+      ever(currentWeight, (_) => _calculateProfileCompleteness()),
       // Recompute completeness whenever any user-fillable profile field
       // changes (covers edits coming from edit-profile sheet, image upload,
       // etc.). currentWeight is handled in its own worker above.
@@ -985,47 +887,15 @@ class ProfileController extends GetxController {
     } catch (_) {}
   }
 
-  void _saveSettingsLocally() async {
-    try {
-      await storage.write('settings', {
-        'notifications': notificationsEnabled.value,
-        'darkMode': darkModeEnabled.value,
-        'weeklyReports': weeklyReportsEnabled.value,
-        'dataBackup': dataBackupEnabled.value,
-        'reminder': reminderEnabled.value,
-        'unitSystem': unitSystem.value,
-      });
-    } catch (e) {
-      if (kDebugMode) {
-        print('Error saving settings locally: $e');
-      }
-    }
-  }
-
-  Future<void> _saveWeightPersistently(double weight) async {
-    try {
-      await storage.write('user_weight', weight);
-      if (kDebugMode) {
-        print('Weight saved locally: ${weight}kg');
-      }
-
-      await _saveWeightToRepo(weight);
-    } catch (e) {
-      if (kDebugMode) {
-        print('Error saving weight persistently: $e');
-      }
-    }
-  }
-
   Future<void> _saveWeightToRepo(double weight, [int retryCount = 0]) async {
     try {
       final authController = Get.find<AuthController>();
       final user = authController.user;
       if (user == null) return;
 
-      final uid = user.uid;
-      final updatedProfile = _cachedProfile?.copyWith(currentWeight: weight) ??
-          UserProfile(id: uid, email: userEmail.value, currentWeight: weight);
+      final saved = await _savedProfile(user.uid);
+      currentWeight.value = weight; // Loading the profile sets the old one.
+      final updatedProfile = saved.copyWith(currentWeight: weight);
 
       final result = await _userRepository.updateUserProfile(updatedProfile);
 
@@ -1052,152 +922,18 @@ class ProfileController extends GetxController {
     }
   }
 
-  Future<void> _updateWeightHistory(double weight) async {
-    try {
-      final history = storage.read('weight_history') ?? <String>[];
-      final today = DateTime.now().toIso8601String().substring(0, 10);
-      final entry = '$today:$weight';
-
-      history.removeWhere((entry) => entry.startsWith(today));
-      history.add(entry);
-
-      if (history.length > 90) {
-        history.removeRange(0, history.length - 90);
-      }
-
-      await storage.write('weight_history', history);
-
-      if (monthlyWeight.length >= 30) {
-        monthlyWeight.removeAt(0);
-      }
-      monthlyWeight.add(weight);
-    } catch (e) {
-      if (kDebugMode) {
-        print('Error updating weight history: $e');
-      }
-    }
-  }
-
   Future<void> _loadUserStats() async {
     try {
       final authController = Get.find<AuthController>();
       final user = authController.user;
       if (user == null) return;
 
-      await _loadNutritionStats(user.uid);
-      await _loadWeightHistory();
-      await _calculateActivityStats();
+      _loadWeightHistory();
     } catch (e) {
       if (kDebugMode) {
         print('Error loading user stats: $e');
       }
     }
-  }
-
-  Future<void> _loadNutritionStats(String uid) async {
-    try {
-      final result =
-          await _nutritionRepository.getMonthlyIntake(uid, DateTime.now());
-
-      result.fold(
-        onSuccess: (intakes) {
-          int totalMeals = 0;
-          double totalCals = 0.0;
-          final Set<String> loggedDates = {};
-          final List<double> dailyCalories = [];
-
-          for (final intake in intakes) {
-            totalMeals += intake.meals.length;
-            totalCals += intake.totalCalories;
-            dailyCalories.add(intake.totalCalories);
-            loggedDates.add(_formatDate(intake.date));
-          }
-
-          totalMealsLogged.value = totalMeals;
-          totalCaloriesConsumed.value = totalCals;
-          weeklyCalories.value = dailyCalories.take(7).toList();
-          totalDaysTracked.value = loggedDates.length;
-          streakDays.value = _calculateStreak(loggedDates);
-
-          if (kDebugMode) {
-            print(
-              'Nutrition stats loaded: $totalMeals meals, ${totalCals.toInt()} calories',
-            );
-          }
-        },
-        onFailure: (failure) {
-          if (kDebugMode) {
-            print('Error loading nutrition stats: ${failure.message}');
-          }
-        },
-      );
-    } catch (e) {
-      if (kDebugMode) {
-        print('Error loading nutrition stats: $e');
-      }
-    }
-  }
-
-  Future<void> _loadWeightHistory() async {
-    try {
-      final history = storage.read('weight_history') ?? <String>[];
-      final weights = <double>[];
-
-      for (String entry in history) {
-        final parts = entry.split(':');
-        if (parts.length == 2) {
-          final weight = double.tryParse(parts[1]);
-          if (weight != null) {
-            weights.add(weight);
-          }
-        }
-      }
-
-      monthlyWeight.value = weights.take(30).toList();
-      if (kDebugMode) {
-        print('Weight history loaded: ${weights.length} entries');
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        print('Error loading weight history: $e');
-      }
-    }
-  }
-
-  Future<void> _calculateActivityStats() async {
-    try {
-      final lastLogin = storage.read('last_login_date');
-      if (lastLogin != null) {
-        lastLoginDate.value = DateTime.parse(lastLogin);
-      }
-
-      await storage.write('last_login_date', DateTime.now().toIso8601String());
-    } catch (e) {
-      if (kDebugMode) {
-        print('Error calculating activity stats: $e');
-      }
-    }
-  }
-
-  int _calculateStreak(Set<String> loggedDates) {
-    if (loggedDates.isEmpty) return 0;
-
-    final sortedDates = loggedDates.toList()..sort((a, b) => b.compareTo(a));
-    final today = DateTime.now();
-    int streak = 0;
-
-    for (int i = 0; i < 365; i++) {
-      final checkDate = today.subtract(Duration(days: i));
-      final dateString = checkDate.toIso8601String().substring(0, 10);
-
-      if (sortedDates.contains(dateString)) {
-        streak++;
-      } else if (i > 0) {
-        break;
-      }
-    }
-
-    return streak;
   }
 
   void _calculateProfileCompleteness() {
@@ -1290,11 +1026,7 @@ class ProfileController extends GetxController {
         final user = authController.user!;
 
         if (!CloudinaryService.instance.isConfigured) {
-          CustomThemeFlushbar.show(
-            title: 'Image upload unavailable',
-            message:
-                'Add CLOUDINARY_CLOUD_NAME and CLOUDINARY_UPLOAD_PRESET to .env to enable photo uploads.',
-          );
+          say('Photo upload is not available right now.');
           return;
         }
 
@@ -1319,16 +1051,10 @@ class ProfileController extends GetxController {
           }
         }
 
-        final updatedProfile = _cachedProfile?.copyWith(
-              profileImageUrl: downloadUrl,
-              photoURL: downloadUrl,
-            ) ??
-            UserProfile(
-              id: user.uid,
-              email: user.email ?? '',
-              profileImageUrl: downloadUrl,
-              photoURL: downloadUrl,
-            );
+        final updatedProfile = (await _savedProfile(user.uid)).copyWith(
+          profileImageUrl: downloadUrl,
+          photoURL: downloadUrl,
+        );
 
         final result = await _userRepository.updateUserProfile(updatedProfile);
         if (result.isSuccess) {
@@ -1337,10 +1063,7 @@ class ProfileController extends GetxController {
 
         profileImageUrl.value = downloadUrl;
         _calculateProfileCompleteness();
-        CustomThemeFlushbar.show(
-          title: 'Success',
-          message: 'Profile image updated successfully',
-        );
+        say('Photo updated');
       }
     } catch (e) {
       if (kDebugMode) {
@@ -1352,7 +1075,8 @@ class ProfileController extends GetxController {
     }
   }
 
-  Future<void> updateProfile({
+  /// Returns whether it was saved. Says why when it wasn't.
+  Future<bool> updateProfile({
     String? name,
     String? bio,
     double? currentWeight,
@@ -1360,6 +1084,7 @@ class ProfileController extends GetxController {
     double? userHeight,
     int? userAge,
     String? userGender,
+    String? activity,
   }) async {
     try {
       isSaving.value = true;
@@ -1385,36 +1110,28 @@ class ProfileController extends GetxController {
 
       final user = authController.user!;
 
-      await _updateAuthProfile(user, name);
-
-      final updatedProfile = _cachedProfile?.copyWith(
-            displayName: name?.trim(),
-            bio: bio?.trim(),
-            currentWeight: currentWeight,
-            targetWeight: targetWeight,
-            height: userHeight,
-            age: userAge,
-            gender: userGender != null ? _parseGender(userGender) : null,
-          ) ??
-          UserProfile(
-            id: user.uid,
-            email: user.email ?? '',
-            displayName: name?.trim(),
-            bio: bio?.trim(),
-            currentWeight: currentWeight ?? this.currentWeight.value,
-            targetWeight: targetWeight ?? this.targetWeight.value,
-            height: userHeight ?? height.value,
-            age: userAge ?? age.value,
-            gender: userGender != null
-                ? _parseGender(userGender)
-                : _parseGender(gender.value),
-          );
+      final updatedProfile = (await _savedProfile(user.uid)).copyWith(
+        displayName: name?.trim(),
+        bio: bio?.trim(),
+        currentWeight: currentWeight,
+        targetWeight: targetWeight,
+        height: userHeight,
+        age: userAge,
+        gender: userGender != null ? _parseGender(userGender) : null,
+      );
 
       final result = await _userRepository.updateUserProfile(updatedProfile);
 
-      if (result.isSuccess) {
-        _cachedProfile = updatedProfile;
+      if (result.isFailure) throw Exception(result.failure.message);
+      _cachedProfile = updatedProfile;
+      if (activity != null) {
+        activityLevelChoice.value = activity;
+        await storage.write('activity_level', activity);
       }
+      await authController.updateProfile(
+        displayName: name?.trim(),
+        activityLevel: activity,
+      );
 
       await _updateLocalValues(
         name,
@@ -1426,18 +1143,15 @@ class ProfileController extends GetxController {
         userGender,
       );
 
-      _updateControllers();
       _calculateProfileCompleteness();
 
-      CustomThemeFlushbar.show(
-        title: 'Profile Updated',
-        message: 'Your profile has been updated successfully',
-      );
+      return true;
     } catch (e) {
       if (kDebugMode) {
         print('Error updating profile: $e');
       }
-      _showErrorSnackbar('Failed to update profile: ${e.toString()}');
+      say('Could not save. ${e.toString().replaceFirst('Exception: ', '')}');
+      return false;
     } finally {
       isSaving.value = false;
     }
@@ -1476,21 +1190,6 @@ class ProfileController extends GetxController {
     return null;
   }
 
-  Future<void> _updateAuthProfile(user, String? name) async {
-    try {
-      if (name != null && name.trim().isNotEmpty && name != userName.value) {
-        await user.updateDisplayName(name.trim());
-        if (kDebugMode) {
-          print('Auth display name updated');
-        }
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        print('Auth update error (continuing): $e');
-      }
-    }
-  }
-
   Future<void> _updateLocalValues(
     String? name,
     String? bio,
@@ -1508,9 +1207,9 @@ class ProfileController extends GetxController {
     if (bio != null) userBio.value = bio.trim();
 
     if (currentWeight != null && currentWeight > 0) {
-      final oldWeight = this.currentWeight.value;
-      this.currentWeight.value = currentWeight;
-      await _syncWeightWithNutrition(oldWeight, currentWeight);
+      if (currentWeight != this.currentWeight.value) {
+        await updateWeight(currentWeight);
+      }
     }
 
     if (targetWeight != null && targetWeight > 0) {
@@ -1519,135 +1218,6 @@ class ProfileController extends GetxController {
     if (userHeight != null && userHeight > 0) height.value = userHeight;
     if (userAge != null && userAge > 0) age.value = userAge;
     if (userGender != null && userGender.isNotEmpty) gender.value = userGender;
-  }
-
-  Future<void> _syncWeightWithNutrition(
-    double oldWeight,
-    double newWeight,
-  ) async {
-    try {
-      if (isSyncing.value) return;
-
-      isSyncing.value = true;
-      if (kDebugMode) {
-        print('ProfileController: Syncing weight change...');
-      }
-
-      await _saveWeightPersistently(newWeight);
-
-      try {
-        final nutritionController = Get.find<NutritionController>();
-        nutritionController.syncWeightChange(newWeight);
-        if (kDebugMode) {
-          print('Weight synced with NutritionController');
-        }
-      } catch (nutritionError) {
-        if (kDebugMode) {
-          print(
-            'Nutrition sync failed (weight saved locally): $nutritionError',
-          );
-        }
-        CustomThemeFlushbar.show(
-          title: 'Partial Sync',
-          message: 'Weight saved locally, nutrition sync will retry later',
-        );
-      }
-
-      if (kDebugMode) {
-        print('Weight sync complete: $oldWeight \u2192 $newWeight kg');
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        print('Error syncing weight: $e');
-      }
-    } finally {
-      isSyncing.value = false;
-    }
-  }
-
-  void _updateControllers() {
-    nameController.text = userName.value;
-    bioController.text = userBio.value;
-    weightController.text = currentWeight.value.toString();
-    targetController.text = targetWeight.value.toString();
-    heightController.text = height.value.toString();
-    ageController.text = age.value.toString();
-  }
-
-  Future<void> updateSettings({
-    bool? notifications,
-    bool? darkMode,
-    bool? weeklyReports,
-    bool? dataBackup,
-    bool? reminder,
-    String? unitSystem,
-  }) async {
-    try {
-      final authController = Get.find<AuthController>();
-      final user = authController.user;
-      if (user == null) {
-        throw Exception('User not authenticated');
-      }
-
-      final uid = user.uid;
-
-      if (notifications != null) notificationsEnabled.value = notifications;
-      if (darkMode != null) darkModeEnabled.value = darkMode;
-      if (weeklyReports != null) weeklyReportsEnabled.value = weeklyReports;
-      if (dataBackup != null) dataBackupEnabled.value = dataBackup;
-      if (reminder != null) reminderEnabled.value = reminder;
-      if (unitSystem != null) this.unitSystem.value = unitSystem;
-
-      UserPreferences prefs = const UserPreferences();
-      final prefsResult = await _preferencesRepository.getPreferences(uid);
-      if (prefsResult.isSuccess) {
-        prefs = prefsResult.value;
-      }
-
-      final updatedSettings = Map<String, dynamic>.from(prefs.settings);
-      if (notifications != null) {
-        updatedSettings['notificationsEnabled'] = notifications;
-      }
-      if (darkMode != null) updatedSettings['darkModeEnabled'] = darkMode;
-      if (weeklyReports != null) {
-        updatedSettings['weeklyReportsEnabled'] = weeklyReports;
-      }
-      if (dataBackup != null) updatedSettings['dataBackupEnabled'] = dataBackup;
-      if (reminder != null) updatedSettings['reminderEnabled'] = reminder;
-      if (unitSystem != null) updatedSettings['unitSystem'] = unitSystem;
-
-      final updatedPrefs = prefs.copyWith(settings: updatedSettings);
-      await _preferencesRepository.savePreferences(uid, updatedPrefs);
-
-      _saveSettingsLocally();
-
-      // Sync the relevant notification flags to the local key namespace used
-      // by the notification service, then re-apply the schedule so OS-level
-      // alarms match the new preferences immediately.
-      if (weeklyReports != null) {
-        await storage.write('working_weekly_enabled', weeklyReports);
-      }
-      if (reminder != null) {
-        // The legacy "reminder" toggle gates the evening review.
-        await storage.write('working_evening_enabled', reminder);
-      }
-      try {
-        if (Get.isRegistered<NotificationService>()) {
-          await NotificationService.to.applyAllSettings();
-        }
-      } catch (e) {
-        if (kDebugMode) {
-          print('Failed to re-apply notification schedule: $e');
-        }
-      }
-
-      CustomThemeFlushbar.show(
-        title: 'Settings Updated',
-        message: 'Your preferences have been saved',
-      );
-    } catch (e) {
-      _showErrorSnackbar('Failed to update settings: ${e.toString()}');
-    }
   }
 
   Future<void> exportUserData() async {
@@ -1677,10 +1247,7 @@ class ProfileController extends GetxController {
         ),
       );
 
-      CustomThemeFlushbar.show(
-        title: 'Export ready',
-        message: 'Your data has been exported',
-      );
+      
     } catch (e) {
       _showErrorSnackbar('Failed to export data: ${e.toString()}');
     } finally {
@@ -1710,12 +1277,24 @@ class ProfileController extends GetxController {
 
     data['weightHistory'] = storage.read('weight_history') ?? [];
 
-    data['settings'] = {
-      'notifications': notificationsEnabled.value,
-      'darkMode': darkModeEnabled.value,
-      'weeklyReports': weeklyReportsEnabled.value,
-      'unitSystem': unitSystem.value,
+    final nutrition = Get.find<NutritionController>();
+    data['goals'] = {
+      'calories': nutrition.calorieGoal.value,
+      'proteins': nutrition.proteinGoal.value,
+      'carbs': nutrition.carbGoal.value,
+      'fat': nutrition.fatGoal.value,
     };
+
+    // Every logged day, with its meals.
+    final days = await _nutritionRepository.getIntakeBetween(
+      uid,
+      DateTime(2000),
+      DateTime.now().add(const Duration(days: 1)),
+    );
+    if (days.isFailure) throw Exception(days.failure.message);
+    data['days'] = [
+      for (final d in days.value) NutritionMapper.toModel(d).toMap(),
+    ];
 
     data['exportedAt'] = DateTime.now().toIso8601String();
 
@@ -1724,9 +1303,6 @@ class ProfileController extends GetxController {
 
   Future<void> deleteAccount() async {
     try {
-      final confirmed = await _showDeleteConfirmation();
-      if (!confirmed) return;
-
       isLoading.value = true;
       final authController = Get.find<AuthController>();
 
@@ -1736,151 +1312,54 @@ class ProfileController extends GetxController {
 
       final user = authController.user!;
 
-      final password = await _showPasswordDialog();
-      if (password == null) {
+      final reauthenticated = await _reauthenticateForDeletion(user);
+      if (!reauthenticated) {
         isLoading.value = false;
         return;
       }
 
-      final credential = EmailAuthProvider.credential(
-        email: user.email!,
-        password: password,
-      );
-      await user.reauthenticateWithCredential(credential);
-
       await _deleteUserData(user.uid);
 
+      await MealPhotoService.deleteAll();
+      await ReminderService.to.cancelAll();
       await storage.erase();
 
       await user.delete();
 
       Get.offAll(() => const LoginPage());
 
-      CustomThemeFlushbar.show(
-        title: 'Account Deleted',
-        message: 'Your account and all data have been deleted successfully',
-      );
+      say('Your account and data are deleted');
     } catch (e) {
       if (kDebugMode) {
         print('Error deleting account: $e');
       }
-      _showErrorSnackbar('Failed to delete account: ${e.toString()}');
+      final wrong =
+          e is FirebaseAuthException &&
+          const {
+            'wrong-password',
+            'invalid-credential',
+            'INVALID_LOGIN_CREDENTIALS',
+          }.contains(e.code);
+      say(
+        wrong
+            ? 'Wrong password. Nothing was deleted.'
+            : 'Could not delete your account. Check your connection.',
+      );
     } finally {
       isLoading.value = false;
     }
-  }
-
-  Future<bool> _showDeleteConfirmation() async {
-    final ctx = Get.context;
-    if (ctx == null) return false;
-
-    final confirmed = await showModalBottomSheet<bool>(
-      context: ctx,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      useSafeArea: true,
-      builder: (sheetCtx) {
-        final scheme = Theme.of(sheetCtx).colorScheme;
-        final textTheme = Theme.of(sheetCtx).textTheme;
-        return SafeArea(
-          top: false,
-          child: Container(
-            decoration: BoxDecoration(
-              color: scheme.surface,
-              borderRadius: const BorderRadius.vertical(
-                top: Radius.circular(24),
-              ),
-            ),
-            padding: EdgeInsets.only(
-              left: 20,
-              right: 20,
-              top: 12,
-              bottom: 16 + MediaQuery.of(sheetCtx).viewInsets.bottom,
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                // Drag handle
-                Center(
-                  child: Container(
-                    width: 36,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: scheme.onSurface.withValues(alpha: 0.18),
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  'Delete account?',
-                  style: textTheme.titleLarge?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  'This permanently removes your account, all logged meals, '
-                  'and weight history. This cannot be undone.',
-                  style: textTheme.bodyMedium?.copyWith(
-                    color: scheme.onSurface.withValues(alpha: 0.75),
-                  ),
-                ),
-                const SizedBox(height: 24),
-                Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: () =>
-                            Navigator.of(sheetCtx).pop(false),
-                        style: OutlinedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 14),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          side: BorderSide(color: scheme.outlineVariant),
-                        ),
-                        child: const Text('Cancel'),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: FilledButton(
-                        onPressed: () => Navigator.of(sheetCtx).pop(true),
-                        style: FilledButton.styleFrom(
-                          backgroundColor: scheme.error,
-                          foregroundColor: scheme.onError,
-                          padding: const EdgeInsets.symmetric(vertical: 14),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                        ),
-                        child: const Text('Delete'),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-
-    return confirmed == true;
   }
 
   Future<String?> _showPasswordDialog() async {
     final passwordController = TextEditingController();
     final result = await Get.dialog<String>(
       AlertDialog(
-        title: const Text('Re-authenticate'),
+        title: const Text('Confirm it is you'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             const Text(
-              'Please enter your password to confirm account deletion.',
+              'Enter your password to delete your account.',
             ),
             const SizedBox(height: 16),
             TextField(
@@ -1898,9 +1377,9 @@ class ProfileController extends GetxController {
             onPressed: () => Get.back(result: null),
             child: const Text('Cancel'),
           ),
-          ElevatedButton(
+          TextButton(
             onPressed: () => Get.back(result: passwordController.text),
-            child: const Text('Confirm'),
+            child: const Text('Delete'),
           ),
         ],
       ),
@@ -1909,15 +1388,57 @@ class ProfileController extends GetxController {
     return result;
   }
 
+  Future<bool> _reauthenticateForDeletion(User user) async {
+    final providerIds = user.providerData.map((p) => p.providerId).toSet();
+    final hasGoogle = providerIds.contains(GoogleAuthProvider.PROVIDER_ID);
+    final hasPassword = providerIds.contains(EmailAuthProvider.PROVIDER_ID);
+
+    if (hasPassword && user.email != null) {
+      final password = await _showPasswordDialog();
+      if (password == null) return false;
+      final credential = EmailAuthProvider.credential(
+        email: user.email!,
+        password: password,
+      );
+      await user.reauthenticateWithCredential(credential);
+      return true;
+    }
+
+    if (hasGoogle) {
+      final googleUser = await GoogleSignIn().signIn();
+      if (googleUser == null) return false;
+      final googleAuth = await googleUser.authentication;
+      final credential = GoogleAuthProvider.credential(
+        accessToken: googleAuth.accessToken,
+        idToken: googleAuth.idToken,
+      );
+      try {
+        await user.reauthenticateWithCredential(credential);
+      } on TypeError {
+        // Same plugin bug as Google sign-in: it succeeds, then fails while
+        // decoding the answer. A refused credential is a FirebaseAuthException.
+      }
+      return true;
+    }
+
+    throw Exception('Unsupported sign-in method for account deletion');
+  }
+
   Future<void> _deleteUserData(String uid) async {
-    await _userRepository.deleteUserProfile(uid);
-    await _nutritionRepository.clearAllMeals(uid);
+    final results = await Future.wait([
+      _nutritionRepository.clearAllMeals(uid),
+      _preferencesRepository.deletePreferences(uid),
+      _userRepository.deleteUserProfile(uid),
+    ]);
+    for (final result in results) {
+      if (result.isFailure) {
+        throw Exception(result.failure.message);
+      }
+    }
   }
 
   Future<void> signOut() async {
     try {
-      _saveSettingsLocally();
-
       // Clear per-user local caches before tearing down the auth session
       // so the next signed-in user doesn't see stale data bleed through.
       try {
@@ -1946,9 +1467,10 @@ class ProfileController extends GetxController {
       // Clear in-memory Rx state.
       achievementUnlocks.clear();
       goalHitDays.clear();
-      monthlyWeight.clear();
+      weightLog.clear();
       achievements.clear();
-      weeklyCalories.clear();
+      _loggedDays.clear();
+      _loggedDaysUid = null;
       totalMealsLogged.value = 0;
       totalCaloriesConsumed.value = 0.0;
       streakDays.value = 0;
@@ -1957,10 +1479,15 @@ class ProfileController extends GetxController {
       final authController = Get.find<AuthController>();
       await authController.signOut();
 
-      final settings = storage.read('settings');
+      // The look of the app belongs to the phone, not the account.
+      final keep = {
+        for (final k in const ['theme_mode_v2', 'use_dynamic_color', 'seed_color'])
+          if (storage.hasData(k)) k: storage.read(k),
+      };
+      await ReminderService.to.cancelAll();
       await storage.erase();
-      if (settings != null) {
-        await storage.write('settings', settings);
+      for (final e in keep.entries) {
+        await storage.write(e.key, e.value);
       }
 
       Get.offAll(() => const LoginPage());
@@ -1972,43 +1499,8 @@ class ProfileController extends GetxController {
     }
   }
 
-  Future<void> clearStoredData({bool keepSettings = true}) async {
-    try {
-      if (keepSettings) {
-        final settings = storage.read('settings');
-        await storage.erase();
-        if (settings != null) {
-          await storage.write('settings', settings);
-        }
-      } else {
-        await storage.erase();
-      }
-
-      if (kDebugMode) {
-        print('Stored data cleared');
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        print('Error clearing stored data: $e');
-      }
-    }
-  }
-
   void _showErrorSnackbar(String message) {
-    CustomThemeFlushbar.show(title: '\u274C Error', message: message);
-  }
-
-  void _disposeControllers() {
-    nameController.dispose();
-    bioController.dispose();
-    weightController.dispose();
-    targetController.dispose();
-    heightController.dispose();
-    ageController.dispose();
-  }
-
-  String _formatDate(DateTime date) {
-    return '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
+    say(message);
   }
 
   Gender _parseGender(String value) {
@@ -2049,39 +1541,5 @@ class ProfileController extends GetxController {
     return 'Obese';
   }
 
-  Color get bmiColor {
-    final bmiValue = bmi;
-    if (bmiValue < 18.5) return Colors.blue;
-    if (bmiValue < 25) return Colors.green;
-    if (bmiValue < 30) return Colors.orange;
-    return Colors.red;
-  }
 
-  double get weightToTarget => currentWeight.value - targetWeight.value;
-
-  String get weightToTargetText {
-    final diff = weightToTarget;
-    if (diff > 0) {
-      return '${diff.toStringAsFixed(1)} kg above target';
-    } else if (diff < 0) {
-      return '${(-diff).toStringAsFixed(1)} kg to target';
-    }
-    return 'At target weight!';
-  }
-
-  String get profileCompletenessText {
-    final percentage = (profileCompleteness.value * 100).toInt();
-    if (percentage >= 90) return 'Profile Complete!';
-    if (percentage >= 70) return 'Almost Complete';
-    if (percentage >= 50) return 'Half Complete';
-    return 'Needs Completion';
-  }
-
-  String get activityLevel {
-    if (streakDays.value >= 30) return 'Super Active';
-    if (streakDays.value >= 14) return 'Very Active';
-    if (streakDays.value >= 7) return 'Active';
-    if (streakDays.value >= 3) return 'Getting Started';
-    return 'New User';
-  }
 }

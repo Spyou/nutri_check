@@ -28,6 +28,10 @@ class MealEntry extends Equatable {
   final String id;
   final String name;
   final MealType type;
+  final double servings;
+
+  /// Weight of one serving, when known.
+  final double? servingGrams;
   final double calories;
   final double proteins;
   final double carbs;
@@ -44,6 +48,8 @@ class MealEntry extends Equatable {
     required this.id,
     required this.name,
     required this.type,
+    this.servings = 1,
+    this.servingGrams,
     this.calories = 0,
     this.proteins = 0,
     this.carbs = 0,
@@ -60,6 +66,7 @@ class MealEntry extends Equatable {
   MealEntry copyWith({
     String? name,
     MealType? type,
+    double? servings,
     double? calories,
     double? proteins,
     double? carbs,
@@ -76,6 +83,8 @@ class MealEntry extends Equatable {
       id: id,
       name: name ?? this.name,
       type: type ?? this.type,
+      servings: servings ?? this.servings,
+      servingGrams: servingGrams,
       calories: calories ?? this.calories,
       proteins: proteins ?? this.proteins,
       carbs: carbs ?? this.carbs,
@@ -91,5 +100,16 @@ class MealEntry extends Equatable {
   }
 
   @override
-  List<Object?> get props => [id, name, type, calories, proteins, carbs, fat];
+  List<Object?> get props => [
+    id,
+    name,
+    type,
+    servings,
+    calories,
+    proteins,
+    carbs,
+    fat,
+    notes,
+    imageUrl,
+  ];
 }

@@ -1,98 +1,142 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:get/get.dart';
-import 'package:nutri_check/presentation/controllers/main_controller.dart';
-import 'package:nutri_check/presentation/pages/home/home_page.dart';
-import 'package:nutri_check/presentation/pages/nutrition/nutrition_page.dart';
-import 'package:nutri_check/presentation/pages/profile/profile_page.dart';
-import 'package:nutri_check/presentation/pages/scan/scan_page.dart';
-import 'package:nutri_check/presentation/pages/search/search_page.dart';
 
-class MainPage extends GetView<MainController> {
-  static const int _scanIndex = 2;
+import '../controllers/nutrition_controller.dart';
+import '../widgets/ui.dart';
+import 'add/add_food_page.dart';
+import 'progress/progress_page.dart';
+import 'today/today_page.dart';
+import 'you/you_page.dart';
 
-  final List<Widget> _pages = [
-    const HomePage(),
-    const SearchPage(),
-    const ScanPage(),
-    const NutritionPage(),
-    const ProfilePage(),
+/// Home, Progress and You, with one button to add food.
+class MainPage extends StatefulWidget {
+  const MainPage({super.key});
+
+  @override
+  State<MainPage> createState() => _MainPageState();
+}
+
+class _MainPageState extends State<MainPage> {
+  static const _tabs = [
+    (Icons.home_outlined, Icons.home_rounded, 'Home'),
+    (Icons.bar_chart_outlined, Icons.bar_chart_rounded, 'Progress'),
+    (Icons.person_outline_rounded, Icons.person_rounded, 'You'),
   ];
+  static const _pages = [TodayPage(), ProgressPage(), YouPage()];
 
-  MainPage({super.key});
+  int _tab = 0;
 
-  Widget _buildPage(int index, int currentIndex) {
-    final page = _pages[index];
-    // Pause the scan page subtree (including the camera preview) whenever
-    // it is not the active tab so the MobileScanner does not keep the
-    // camera alive while the user is on Home / Search / Nutrition / Profile.
-    if (index == _scanIndex) {
-      final bool isActive = currentIndex == _scanIndex;
-      return TickerMode(
-        enabled: isActive,
-        child: Visibility(
-          visible: isActive,
-          maintainState: true,
-          maintainAnimation: true,
-          child: page,
-        ),
-      );
+  /// Tabs are built on first visit, so Progress doesn't ask for its AI
+  /// summary before anyone looks at it.
+  final _seen = {0};
+
+  void _open(int tab) {
+    // Tapping Home again goes back to today from another day.
+    if (tab == 0 && _tab == 0) {
+      Get.find<NutritionController>().showDate(DateTime.now());
     }
-    return page;
+    setState(() {
+      _tab = tab;
+      _seen.add(tab);
+    });
   }
 
   @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      body: Obx(
-        () => IndexedStack(
-          index: controller.currentIndex.value,
-          children: [
-            for (int i = 0; i < _pages.length; i++)
-              _buildPage(i, controller.currentIndex.value),
-          ],
+  Widget build(BuildContext context) => Scaffold(
+    extendBody: true,
+    body: IndexedStack(
+      index: _tab,
+      children: [
+        for (final (i, page) in _pages.indexed)
+          _seen.contains(i) ? page : const SizedBox(),
+      ],
+    ),
+    bottomNavigationBar: _bar(context),
+  );
+
+  Widget _bar(BuildContext context) {
+    final c = context.colors;
+    return DecoratedBox(
+      // Content fades out behind the bar instead of being cut off.
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          stops: const [0, .45],
+          colors: [c.surface.withValues(alpha: 0), c.surface],
         ),
       ),
-      bottomNavigationBar: Obx(
-        () => NavigationBar(
-          selectedIndex: controller.currentIndex.value,
-          onDestinationSelected: (int index) {
-            HapticFeedback.lightImpact();
-            controller.changeIndex(index);
-          },
-          backgroundColor: Theme.of(context).colorScheme.surface,
-          indicatorColor:
-              Theme.of(context).colorScheme.primary.withValues(alpha: 0.12),
-          elevation: 8,
-          height: 80,
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
+          child: Row(
+            children: [
+              Expanded(
+                child: Container(
+                  height: 64,
+                  padding: const EdgeInsets.all(6),
+                  decoration: BoxDecoration(
+                    color: context.fill,
+                    borderRadius: BorderRadius.circular(32),
+                  ),
+                  child: Row(
+                    children: [
+                      for (final (i, t) in _tabs.indexed)
+                        Expanded(child: _item(context, i, t)),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              RoundButton(
+                Icons.add_rounded,
+                label: 'Add food',
+                size: 64,
+                color: c.onPrimary,
+                background: c.primary,
+                onTap: AddFoodPage.open,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
-          destinations: const [
-            NavigationDestination(
-              icon: Icon(Icons.home_outlined),
-              selectedIcon: Icon(Icons.home),
-              label: 'Home',
+  Widget _item(BuildContext context, int i, (IconData, IconData, String) tab) {
+    final on = _tab == i;
+    final color = on ? context.colors.onSurface : context.muted;
+    return MergeSemantics(
+      child: Semantics(
+        selected: on,
+        child: Pressable(
+          onTap: () => _open(i),
+          child: AnimatedContainer(
+            duration: motion(context, 200),
+            curve: Curves.easeOut,
+            decoration: BoxDecoration(
+              color: on ? context.raised : context.raised.withValues(alpha: 0),
+              borderRadius: BorderRadius.circular(26),
             ),
-            NavigationDestination(
-              icon: Icon(Icons.search_outlined),
-              selectedIcon: Icon(Icons.search),
-              label: 'Search',
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(on ? tab.$2 : tab.$1, size: 23, color: color),
+                Flexible(
+                  child: FittedBox(
+                    child: Text(
+                      tab.$3,
+                      style: context.text.labelSmall?.copyWith(
+                        fontSize: 12,
+                        color: color,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
-            NavigationDestination(
-              icon: Icon(Icons.qr_code_scanner_outlined),
-              selectedIcon: Icon(Icons.qr_code_scanner),
-              label: 'Scan',
-            ),
-            NavigationDestination(
-              icon: Icon(Icons.restaurant_menu_outlined),
-              selectedIcon: Icon(Icons.restaurant_menu),
-              label: 'Nutrition',
-            ),
-            NavigationDestination(
-              icon: Icon(Icons.person_outline),
-              selectedIcon: Icon(Icons.person),
-              label: 'Profile',
-            ),
-          ],
+          ),
         ),
       ),
     );

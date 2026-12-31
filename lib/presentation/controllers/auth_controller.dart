@@ -4,11 +4,10 @@ import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:get_storage/get_storage.dart';
 import 'package:google_sign_in/google_sign_in.dart';
-import 'package:nutri_check/core/utils/components/custom_flushbar.dart';
+import 'package:nutri_check/core/utils/say.dart';
 import 'package:nutri_check/presentation/pages/auth/login_page.dart';
 
 import '../../data/models/user_model.dart';
-import '../../domain/entities/user_profile.dart' show Gender;
 import '../pages/auth/onboarding_page.dart';
 import '../pages/main_page.dart';
 import '../services/user_service.dart';
@@ -39,7 +38,6 @@ class AuthController extends GetxController {
 
   User? get user => _user.value;
   UserModel? get userModel => _userModel.value;
-  bool get isLoggedIn => _user.value != null;
 
   // Public Rx getters so other controllers (e.g. ProfileController) can
   // subscribe to user/model changes without reaching into private state.
@@ -120,8 +118,13 @@ class AuthController extends GetxController {
     } catch (_) {}
   }
 
+  /// Where this person was last sent, so signing up doesn't open the setup
+  /// twice and lose what was typed.
+  String? _opened;
+
   Future<void> _setInitialScreen(User? user) async {
     if (user == null) {
+      _opened = null;
       if (kDebugMode) {
         print('User not logged in');
       }
@@ -183,10 +186,13 @@ class AuthController extends GetxController {
     final modelComplete = _userModel.value?.onboardingComplete;
     final needsOnboarding =
         (modelComplete ?? localOnboardingComplete ?? false) != true;
+    final target = '${user.uid}/$needsOnboarding';
+    if (_opened == target) return;
+    _opened = target;
     if (needsOnboarding) {
       Get.offAll(() => const OnboardingPage());
     } else {
-      Get.offAll(() => MainPage());
+      Get.offAll(() => const MainPage());
     }
   }
 
@@ -260,17 +266,13 @@ class AuthController extends GetxController {
         // the correct onboardingComplete value.
         await _setInitialScreen(_user.value);
 
-        CustomThemeFlushbar.show(
-          title: 'Welcome',
-          message: 'Account created. Let\'s personalize your goals.',
-        );
       }
     } on FirebaseAuthException catch (e) {
       error.value = _getErrorMessage(e);
-      CustomThemeFlushbar.show(title: 'Error', message: error.value);
+      say(error.value);
     } catch (e) {
       error.value = 'An unexpected error occurred';
-      CustomThemeFlushbar.show(title: 'Error', message: error.value);
+      say(error.value);
     } finally {
       isLoading.value = false;
     }
@@ -283,18 +285,13 @@ class AuthController extends GetxController {
 
       await _auth.signInWithEmailAndPassword(email: email, password: password);
 
-      CustomThemeFlushbar.show(
-        title: 'Login Successful!',
-        message: 'Welcome back! Redirecting to your nutrition tracker...',
-      );
-
       HapticFeedback.lightImpact();
     } on FirebaseAuthException catch (e) {
       error.value = _getErrorMessage(e);
-      CustomThemeFlushbar.show(title: 'Login Failed', message: error.value);
+      say(error.value);
     } catch (e) {
       error.value = 'An unexpected error occurred';
-      CustomThemeFlushbar.show(title: 'Error', message: error.value);
+      say(error.value);
     } finally {
       isLoading.value = false;
     }
@@ -345,15 +342,9 @@ class AuthController extends GetxController {
       final label = (user.displayName?.isNotEmpty == true)
           ? user.displayName
           : (user.email?.isNotEmpty == true ? user.email : null);
-      CustomThemeFlushbar.show(
-        title: 'Welcome',
-        message: label != null ? 'Signed in as $label' : 'Signed in successfully',
-      );
+      say(label != null ? 'Signed in as $label' : 'Signed in successfully');
     } catch (e) {
-      CustomThemeFlushbar.show(
-        title: 'Sign-in failed',
-        message: 'Couldn\'t sign in with Google. Try again.',
-      );
+      say('Couldn\'t sign in with Google. Try again.');
       if (kDebugMode) print('Google sign-in error: $e');
     } finally {
       isLoading.value = false;
@@ -396,7 +387,10 @@ class AuthController extends GetxController {
           displayName: needsName ? name : null,
           photoURL: needsPhoto ? photoUrl : null,
         );
-        await _userService.updateUserData(updated);
+        await _userService.updateUserFields(uid, {
+          if (needsName) 'displayName': name,
+          if (needsPhoto) 'photoURL': photoUrl,
+        });
         _userModel.value = updated;
       } else {
         _userModel.value = existing;
@@ -411,15 +405,9 @@ class AuthController extends GetxController {
       await _auth.signOut();
       _userModel.value = null;
       _clearSession();
-      CustomThemeFlushbar.show(
-        title: 'Success',
-        message: 'Logged out successfully!',
-      );
+      say('Signed out');
     } catch (e) {
-      CustomThemeFlushbar.show(
-        title: 'Error',
-        message: 'Error signing out: ${e.toString()}',
-      );
+      say('Error signing out: ${e.toString()}');
     }
   }
 
@@ -427,12 +415,9 @@ class AuthController extends GetxController {
     try {
       isLoading.value = true;
       await _auth.sendPasswordResetEmail(email: email);
-      CustomThemeFlushbar.show(
-        title: 'Success',
-        message: 'Password reset email sent! Check your inbox.',
-      );
+      say('Reset link sent. Check your email.');
     } on FirebaseAuthException catch (e) {
-      CustomThemeFlushbar.show(title: 'Error', message: _getErrorMessage(e));
+      say(_getErrorMessage(e));
     } finally {
       isLoading.value = false;
     }
@@ -446,18 +431,11 @@ class AuthController extends GetxController {
   Future<void> markOnboardingComplete() async {
     final user = _user.value;
     if (user == null) return;
-    final current = _userModel.value;
+    _userModel.value = _userModel.value?.copyWith(onboardingComplete: true);
     try {
-      if (current != null) {
-        final updated = current.copyWith(onboardingComplete: true);
-        await _userService.updateUserData(updated);
-        _userModel.value = updated;
-      } else {
-        // Belt-and-suspenders: merge-set the flag straight onto the
-        // doc so the source of truth is always written, even if the
-        // local model hasn't loaded yet for any reason.
-        await _userService.setOnboardingComplete(user.uid);
-      }
+      await _userService.updateUserFields(user.uid, {
+        'onboardingComplete': true,
+      });
     } catch (e) {
       if (kDebugMode) print('Error marking onboarding complete: $e');
     }
@@ -468,105 +446,28 @@ class AuthController extends GetxController {
 
   Future<void> updateProfile({
     String? displayName,
-    String? photoURL,
-    double? currentWeight,
-    double? targetWeight,
-    double? height,
-    int? age,
-    String? gender,
     String? activityLevel,
   }) async {
-    try {
-      if (_user.value != null && _userModel.value != null) {
-        if (displayName != null) {
-          // Known firebase_auth+google_sign_in Pigeon cast bug: the
-          // call still mutates server state but throws on Dart-side
-          // decoding. Treat as non-fatal — Firestore write below is
-          // the canonical store.
-          try {
-            await _user.value!.updateDisplayName(displayName);
-          } catch (e) {
-            if (kDebugMode) {
-              print('updateDisplayName threw (ignored): $e');
-            }
-          }
-        }
-        if (photoURL != null) {
-          try {
-            await _user.value!.updatePhotoURL(photoURL);
-          } catch (e) {
-            if (kDebugMode) {
-              print('updatePhotoURL threw (ignored): $e');
-            }
-          }
-        }
-
-        final updatedUser = _userModel.value!.copyWith(
-          displayName: displayName,
-          photoURL: photoURL,
-          currentWeight: currentWeight,
-          targetWeight: targetWeight,
-          height: height,
-          age: age,
-          gender: gender != null
-              ? Gender.values.firstWhere(
-                  (e) => e.name.toLowerCase() == gender.toLowerCase(),
-                  orElse: () => Gender.male,
-                )
-              : null,
-          activityLevel: activityLevel,
-        );
-
-        await _userService.updateUserData(updatedUser);
-        _userModel.value = updatedUser;
-        _saveSession();
-
-        CustomThemeFlushbar.show(
-          title: 'Success',
-          message: 'Profile updated successfully!',
-        );
+    final user = _user.value;
+    if (user == null) return;
+    if (displayName != null) {
+      try {
+        await user.updateDisplayName(displayName);
+      } catch (e) {
+        // Known plugin bug: it saves, then fails while decoding the answer.
+        // The name written below is the one the app uses.
+        if (kDebugMode) print('updateDisplayName threw (ignored): $e');
       }
-    } catch (e) {
-      CustomThemeFlushbar.show(
-        title: 'Error',
-        message: 'Error updating profile: ${e.toString()}',
-      );
     }
-  }
-
-  Future<void> updateNutritionGoals({
-    double? calorieGoal,
-    double? proteinGoal,
-    double? carbGoal,
-    double? fatGoal,
-    double? waterGoal,
-    int? stepsGoal,
-  }) async {
-    try {
-      if (_userModel.value != null) {
-        final updatedUser = _userModel.value!.copyWith(
-          calorieGoal: calorieGoal,
-          proteinGoal: proteinGoal,
-          carbGoal: carbGoal,
-          fatGoal: fatGoal,
-          waterGoal: waterGoal,
-          stepsGoal: stepsGoal,
-        );
-
-        await _userService.updateUserData(updatedUser);
-        _userModel.value = updatedUser;
-
-        CustomThemeFlushbar.show(
-          title: 'Success',
-          message: 'Nutrition goals updated!',
-        );
-      }
-    } catch (e) {
-      CustomThemeFlushbar.show(
-        title: 'Error',
-        message: 'Error updating goals: ${e.toString()}',
-      );
-    }
+    await _userService.updateUserFields(user.uid, {
+      'displayName': ?displayName,
+      'activityLevel': ?activityLevel,
+    });
+    _userModel.value = _userModel.value?.copyWith(
+      displayName: displayName,
+      activityLevel: activityLevel,
+    );
+    _saveSession();
   }
 
   Future<void> _createUserDocument(User user, {String? displayName}) async {
@@ -589,7 +490,13 @@ class AuthController extends GetxController {
       case 'user-not-found':
         return 'No user found with this email.';
       case 'wrong-password':
-        return 'Wrong password provided.';
+      case 'invalid-credential':
+      case 'INVALID_LOGIN_CREDENTIALS':
+        return 'Wrong email or password.';
+      case 'network-request-failed':
+        return 'No connection. Check your internet and try again.';
+      case 'too-many-requests':
+        return 'Too many attempts. Wait a minute and try again.';
       case 'email-already-in-use':
         return 'An account already exists with this email.';
       case 'weak-password':

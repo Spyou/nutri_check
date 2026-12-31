@@ -6,5 +6,4 @@ abstract class UserRepository {
   Future<Result<void>> createUserProfile(UserProfile profile);
   Future<Result<void>> updateUserProfile(UserProfile profile);
   Future<Result<void>> deleteUserProfile(String uid);
-  Future<Result<void>> updateProfileImage(String uid, String localPath);
 }

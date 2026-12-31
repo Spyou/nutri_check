@@ -1,7 +1,3 @@
-import 'dart:io';
-
-import '../../core/services/cloudinary_service.dart';
-
 import '../../core/config/app_config.dart';
 import '../../core/errors/exceptions.dart';
 import '../../core/errors/failures.dart';
@@ -99,28 +95,4 @@ class UserRepositoryImpl implements UserRepository {
     }
   }
 
-  @override
-  Future<Result<void>> updateProfileImage(String uid, String localPath) async {
-    try {
-      final downloadUrl = await CloudinaryService.instance.uploadImage(
-        File(localPath),
-        folder: 'profile_images',
-        publicId: '${uid}_${DateTime.now().millisecondsSinceEpoch}',
-      );
-      if (downloadUrl == null) {
-        return const Result.failure(
-          ServerFailure(message: 'Image upload failed'),
-        );
-      }
-      await _firebaseDataSource.setDocument(AppConfig.usersCollection, uid, {
-        'photoURL': downloadUrl,
-        'updatedAt': DateTime.now().toIso8601String(),
-      });
-      return const Result.success(null);
-    } on ServerException catch (e) {
-      return Result.failure(ServerFailure(message: e.message));
-    } catch (e) {
-      return Result.failure(ServerFailure(message: e.toString()));
-    }
-  }
 }

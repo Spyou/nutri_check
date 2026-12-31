@@ -1,297 +1,156 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:get_storage/get_storage.dart';
-import 'package:nutri_check/core/constants/app_text_styles.dart';
-import 'package:nutri_check/core/utils/components/custom_flushbar.dart';
 
+/// Holds the look of the app: light, dark or same as phone, and one accent.
 class ThemeService extends GetxService {
+  static const leaf = Color(0xFF2A7A38);
+  static const accents = {
+    'Leaf': leaf,
+    'Berry': Color(0xFFA03463),
+    'Ocean': Color(0xFF2458B8),
+    'Sunset': Color(0xFFB4481C),
+  };
+
+  static const _modeKey = 'theme_mode_v2';
+  static const _oldDarkKey = 'theme_mode';
+  static const _wallpaperKey = 'use_dynamic_color';
+  static const _accentKey = 'seed_color';
+
   final _box = GetStorage();
 
-  static const String _themeKey = 'theme_mode';
-  static const String _material3Key = 'use_material3';
-  static const String _dynamicColorKey = 'use_dynamic_color';
-  static const String _seedColorKey = 'seed_color';
+  final mode = ThemeMode.system.obs;
+  final accent = leaf.obs;
+  final matchWallpaper = false.obs;
 
-  var isDarkMode = false.obs;
-  var useMaterial3 = true.obs;
-  var useDynamicColor = true.obs;
-  Rx<Color> seedColor = Rx<Color>(Colors.green);
-  var systemDynamicColors = Rx<ColorScheme?>(null);
-
-  ThemeData? _cachedLightTheme;
-  ThemeData? _cachedDarkTheme;
-
-  ThemeData get lightTheme =>
-      _cachedLightTheme ??= _buildTheme(Brightness.light);
-  ThemeData get darkTheme => _cachedDarkTheme ??= _buildTheme(Brightness.dark);
-
-  ThemeMode get themeMode =>
-      isDarkMode.value ? ThemeMode.dark : ThemeMode.light;
+  /// The phone's own colour, when it offers one.
+  final wallpaper = Rxn<Color>();
 
   @override
-  Future<void> onInit() async {
+  void onInit() {
     super.onInit();
-    await _initStorage();
-    await _loadSettings();
-    await _loadDynamicColors();
+    final saved = _box.read(_modeKey);
+    final oldDark = _box.read(_oldDarkKey);
+    mode.value = saved is String
+        ? ThemeMode.values.asNameMap()[saved] ?? ThemeMode.system
+        : oldDark is bool
+        ? (oldDark ? ThemeMode.dark : ThemeMode.light)
+        : ThemeMode.system;
+    matchWallpaper.value = _box.read(_wallpaperKey) == true;
+    final c = _box.read(_accentKey);
+    if (c is int) accent.value = Color(c);
   }
 
-  Future<void> _initStorage() async {
-    await GetStorage.init();
+  void setMode(ThemeMode m) {
+    mode.value = m;
+    _box.write(_modeKey, m.name);
   }
 
-  Future<void> _loadSettings() async {
-    try {
-      isDarkMode.value = _box.read(_themeKey) ?? false;
-      useMaterial3.value = _box.read(_material3Key) ?? true;
-      useDynamicColor.value = _box.read(_dynamicColorKey) ?? true;
+  void setAccent(Color c) {
+    accent.value = c;
+    setMatchWallpaper(false);
+    _box.write(_accentKey, c.toARGB32());
+  }
 
-      final savedColorValue = _box.read(_seedColorKey);
-      if (savedColorValue != null) {
-        seedColor.value = Color(savedColorValue);
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        print('Error loading theme settings: $e');
-      }
+  void setMatchWallpaper(bool on) {
+    matchWallpaper.value = on;
+    _box.write(_wallpaperKey, on);
+  }
+
+  Color get _seed =>
+      (matchWallpaper.value ? wallpaper.value : null) ?? accent.value;
+
+  ThemeData get light => buildTheme(Brightness.light, _seed);
+  ThemeData get dark => buildTheme(Brightness.dark, _seed);
+
+  static ThemeData buildTheme(Brightness brightness, Color seed) {
+    final isDark = brightness == Brightness.dark;
+    // Keep any chosen colour readable against the page.
+    var primary = isDark ? Color.lerp(seed, Colors.white, .5)! : seed;
+    while (!isDark && primary.computeLuminance() > .18) {
+      primary = Color.lerp(primary, Colors.black, .1)!;
     }
-  }
 
-  Future<void> _loadDynamicColors() async {
-    try {
-      systemDynamicColors.value = null;
-      if (kDebugMode) {
-        print('Dynamic colors');
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        print('Dynamic colors not available: $e');
-      }
-    }
-  }
+    final ink = isDark ? const Color(0xFFF1F3ED) : const Color(0xFF171A14);
+    final muted = isDark ? const Color(0xFFA2A89B) : const Color(0xFF666B60);
+    final page = isDark ? const Color(0xFF131512) : Colors.white;
+    final fill = isDark ? const Color(0xFF1F221D) : const Color(0xFFF3F4F0);
+    final line = isDark ? const Color(0xFF2A2D27) : const Color(0xFFE9EBE5);
 
-  void toggleThemeMode() {
-    isDarkMode.value = !isDarkMode.value;
-    _saveThemeMode();
-    _applyTheme();
-
-    CustomThemeFlushbar.show(
-      title:
-          'Theme Changed : ${isDarkMode.value ? 'Dark mode activated' : 'Light mode activated'}',
-      message: 'please restart the app to see full effect',
-    );
-  }
-
-  void toggleMaterial3() {
-    useMaterial3.value = !useMaterial3.value;
-    _saveMaterial3Setting();
-    _invalidateCache();
-    _applyTheme();
-    CustomThemeFlushbar.show(
-      title: 'Material Design Changed',
-      message: 'please restart the app to see full effect',
-    );
-  }
-
-  void toggleDynamicColor() {
-    useDynamicColor.value = !useDynamicColor.value;
-    _saveDynamicColorSetting();
-    _invalidateCache();
-    _applyTheme();
-
-    CustomThemeFlushbar.show(
-      title: 'Dynamic Color Changed',
-      message: 'please restart the app to see full effect',
-    );
-  }
-
-  void changeSeedColor(Color color) {
-    seedColor.value = color;
-    _saveSeedColor();
-    _invalidateCache();
-    _applyTheme();
-
-    CustomThemeFlushbar.show(
-      title: 'Color Updated',
-      message: 'please restart the app to see full effect',
-    );
-  }
-
-  void _applyTheme() {
-    Get.changeThemeMode(themeMode);
-  }
-
-  void _invalidateCache() {
-    _cachedLightTheme = null;
-    _cachedDarkTheme = null;
-  }
-
-  /// Public hook so callers (e.g. the DynamicColorBuilder in `main.dart`)
-  /// can drop the cached themes when the system palette becomes available.
-  void invalidateThemeCache() {
-    _invalidateCache();
-  }
-
-  void _saveThemeMode() => _box.write(_themeKey, isDarkMode.value);
-  void _saveMaterial3Setting() => _box.write(_material3Key, useMaterial3.value);
-  void _saveDynamicColorSetting() =>
-      _box.write(_dynamicColorKey, useDynamicColor.value);
-  void _saveSeedColor() =>
-      _box.write(_seedColorKey, seedColor.value.toARGB32());
-
-  ThemeData _buildTheme(Brightness brightness) {
-    final ColorScheme colorScheme;
-    if (useDynamicColor.value && systemDynamicColors.value != null) {
-      if (brightness == Brightness.light) {
-        colorScheme = systemDynamicColors.value!;
-      } else {
-        colorScheme = ColorScheme.fromSeed(
-          seedColor: Color(systemDynamicColors.value!.primary.toARGB32()),
-          brightness: brightness,
+    final scheme = ColorScheme.fromSeed(seedColor: seed, brightness: brightness)
+        .copyWith(
+          primary: primary,
+          onPrimary: isDark ? const Color(0xFF10180F) : Colors.white,
+          surface: page,
+          onSurface: ink,
+          onSurfaceVariant: muted,
+          surfaceContainerLowest: page,
+          surfaceContainerLow: page,
+          surfaceContainer: page,
+          surfaceContainerHigh: page,
+          surfaceContainerHighest: fill,
+          surfaceTint: Colors.transparent,
+          outline: muted,
+          outlineVariant: line,
+          error: isDark ? const Color(0xFFFF9A86) : const Color(0xFFB3301A),
+          inverseSurface: ink,
+          onInverseSurface: page,
         );
-      }
-    } else {
-      colorScheme = ColorScheme.fromSeed(
-        seedColor: seedColor.value,
-        brightness: brightness,
-      );
-    }
+
+    TextStyle t(double size, double height, FontWeight w, [double ls = 0]) =>
+        TextStyle(
+          fontFamily: 'Figtree',
+          fontSize: size,
+          height: height / size,
+          fontWeight: w,
+          letterSpacing: ls,
+          color: ink,
+        );
+    const bold = FontWeight.w700, semi = FontWeight.w600;
+    const regular = FontWeight.w400;
 
     return ThemeData(
-      useMaterial3: useMaterial3.value,
-      colorScheme: colorScheme,
       brightness: brightness,
-      textTheme: AppTextStyles.generateTextTheme(colorScheme),
-      fontFamily: AppTextStyles.fontFamily,
-      elevatedButtonTheme: ElevatedButtonThemeData(
-        style: ElevatedButton.styleFrom(
-          backgroundColor: colorScheme.primary,
-          foregroundColor: colorScheme.onPrimary,
-          elevation: useMaterial3.value ? 1 : 2,
-          shadowColor: colorScheme.shadow,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(useMaterial3.value ? 20 : 8),
-          ),
-          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+      colorScheme: scheme,
+      scaffoldBackgroundColor: page,
+      fontFamily: 'Figtree',
+      splashFactory: NoSplash.splashFactory,
+      highlightColor: ink.withValues(alpha: .05),
+      textTheme: TextTheme(
+        displayLarge: t(72, 72, bold, -3),
+        displayMedium: t(56, 58, bold, -2),
+        headlineLarge: t(34, 40, bold, -1),
+        headlineMedium: t(26, 32, bold, -.5),
+        titleLarge: t(18, 24, bold),
+        titleMedium: t(16, 22, semi),
+        bodyLarge: t(16, 22, regular),
+        bodyMedium: t(16, 22, regular),
+        bodySmall: t(14, 19, regular).copyWith(color: muted),
+        labelLarge: t(16, 22, semi),
+        labelMedium: t(15, 20, semi),
+        labelSmall: t(13, 16, semi).copyWith(color: muted),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(
+          foregroundColor: primary,
+          minimumSize: const Size(44, 44),
+          padding: EdgeInsets.zero,
           textStyle: const TextStyle(
-            fontFamily: AppTextStyles.fontFamily,
-            fontWeight: FontWeight.w600,
+            fontFamily: 'Figtree',
+            fontSize: 16,
+            fontWeight: semi,
           ),
         ),
       ),
-      cardTheme: CardThemeData(
-        elevation: useMaterial3.value ? 1 : 4,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(useMaterial3.value ? 12 : 8),
-        ),
-        color: colorScheme.surface,
-        shadowColor: colorScheme.shadow,
-      ),
-      appBarTheme: AppBarTheme(
-        backgroundColor: Colors.transparent,
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        insetPadding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
         elevation: 0,
-        scrolledUnderElevation: useMaterial3.value ? 3 : 4,
-        centerTitle: false,
-        titleTextStyle: AppTextStyles.generateTextTheme(
-          colorScheme,
-        ).headlineSmall,
-        iconTheme: IconThemeData(color: colorScheme.onSurface),
-        actionsIconTheme: IconThemeData(color: colorScheme.onSurface),
-      ),
-      inputDecorationTheme: InputDecorationTheme(
-        filled: true,
-        fillColor: colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(useMaterial3.value ? 12 : 8),
-          borderSide: BorderSide(color: colorScheme.outline),
-        ),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(useMaterial3.value ? 12 : 8),
-          borderSide: BorderSide(color: colorScheme.outline),
-        ),
-        focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(useMaterial3.value ? 12 : 8),
-          borderSide: BorderSide(color: colorScheme.primary, width: 2),
-        ),
-        errorBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(useMaterial3.value ? 12 : 8),
-          borderSide: BorderSide(color: colorScheme.error),
-        ),
-        contentPadding: const EdgeInsets.all(16),
-        hintStyle: TextStyle(
-          color: colorScheme.onSurface.withValues(alpha: 0.6),
-        ),
-        labelStyle: TextStyle(
-          color: colorScheme.onSurface.withValues(alpha: 0.8),
-        ),
-      ),
-      bottomNavigationBarTheme: BottomNavigationBarThemeData(
-        backgroundColor: colorScheme.surface,
-        selectedItemColor: colorScheme.primary,
-        unselectedItemColor: colorScheme.onSurface.withValues(alpha: 0.6),
-        type: BottomNavigationBarType.fixed,
-        elevation: useMaterial3.value ? 3 : 8,
+        backgroundColor: ink,
+        contentTextStyle: t(16, 22, regular).copyWith(color: page),
+        actionTextColor: page,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       ),
     );
   }
-
-  List<Color> get presetColors => [
-    Colors.green,
-    Colors.blue,
-    Colors.purple,
-    Colors.orange,
-    Colors.pink,
-    Colors.teal,
-    Colors.indigo,
-    Colors.red,
-    Colors.amber,
-    Colors.cyan,
-  ];
-
-  void resetToDefaults() {
-    isDarkMode.value = false;
-    useMaterial3.value = true;
-    useDynamicColor.value = true;
-    seedColor.value = Colors.green;
-
-    _saveThemeMode();
-    _saveMaterial3Setting();
-    _saveDynamicColorSetting();
-    _saveSeedColor();
-    _invalidateCache();
-    _applyTheme();
-
-    CustomThemeFlushbar.show(
-      title: 'Settings Reset',
-      message: 'please restart the app to see full effect',
-    );
-  }
-
-  Color get surfaceColor =>
-      Get.isDarkMode ? const Color(0xFF1C1B1F) : Colors.white;
-  Color get onSurfaceColor => Get.isDarkMode ? Colors.white : Colors.black;
-  Color get primaryColor => seedColor.value;
-  Color get errorColor =>
-      Get.isDarkMode ? const Color(0xFFFFB4AB) : const Color(0xFFBA1A1A);
-  Color get successColor =>
-      Get.isDarkMode ? const Color(0xFF4CAF50) : const Color(0xFF2E7D32);
-  Color get warningColor =>
-      Get.isDarkMode ? const Color(0xFFFF9800) : const Color(0xFFF57C00);
-
-  bool get isLight => !isDarkMode.value;
-  bool get isDark => isDarkMode.value;
-  String get themeStatusText =>
-      isDarkMode.value ? 'Dark Theme Active' : 'Light Theme Active';
-
-  IconData get themeIcon =>
-      isDarkMode.value ? Icons.dark_mode : Icons.light_mode;
-
-  Map<String, dynamic> get currentThemeInfo => {
-    'isDarkMode': isDarkMode.value,
-    'useMaterial3': useMaterial3.value,
-    'useDynamicColor': useDynamicColor.value,
-    'seedColor': seedColor.value.toARGB32().toRadixString(16),
-    'themeMode': themeMode.toString(),
-  };
 }

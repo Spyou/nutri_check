@@ -1,10 +1,12 @@
 import 'package:openfoodfacts/openfoodfacts.dart';
 
+import 'app_config.dart';
+
 class OpenFoodFactsConfig {
   static void initialize() {
     OpenFoodAPIConfiguration.userAgent = UserAgent(
-      name: 'NutriCheck',
-      version: '1.0.0',
+      name: 'NutriCore',
+      version: AppConfig.version,
       system: 'Flutter App',
       url: 'https://github.com/Spyou/NutriCheck',
     );

@@ -1,11 +1,11 @@
 class AppConfig {
-  static const String appName = 'NutriCore';
-  static const String appVersion = '1.0.0';
+  /// Keep the same as in pubspec.yaml.
+  static const String version = '2.0.0';
+  static const String supportEmail = 'krishnavishwakarma2525@gmail.com';
 
   static const String usersCollection = 'users';
   static const String nutritionCollection = 'nutrition_entries';
   static const String preferencesCollection = 'user_preferences';
-  static const String scannedProductsCollection = 'scanned_products';
 
   static const double defaultCalorieGoal = 2000;
   static const double defaultProteinGoal = 150;

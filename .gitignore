@@ -45,8 +45,5 @@ app.*.map.json
 config.json
 secrets.json
 
-# Local tooling / brainstorm artifacts
-.superpowers/
-.opencode/
-docs/superpowers/
-docs/audit/
+# Generated build reports
+/android/build/

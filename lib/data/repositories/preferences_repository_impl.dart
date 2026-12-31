@@ -96,67 +96,15 @@ class PreferencesRepositoryImpl implements PreferencesRepository {
   }
 
   @override
-  Future<Result<void>> addRecentSearch(String uid, String query) async {
+  Future<Result<void>> deletePreferences(String uid) async {
     try {
-      final currentResult = await getPreferences(uid);
-      final current = currentResult.isSuccess
-          ? currentResult.value
-          : const UserPreferences();
-      final updatedSearches = [
-        query,
-        ...current.recentSearches.where((s) => s != query),
-      ].take(10).toList();
-      final updated = current.copyWith(recentSearches: updatedSearches);
-      return savePreferences(uid, updated);
-    } catch (e) {
-      return Result.failure(ServerFailure(message: e.toString()));
-    }
-  }
-
-  @override
-  Future<Result<void>> clearRecentSearches(String uid) async {
-    try {
-      final currentResult = await getPreferences(uid);
-      final current = currentResult.isSuccess
-          ? currentResult.value
-          : const UserPreferences();
-      final updated = current.copyWith(recentSearches: []);
-      return savePreferences(uid, updated);
-    } catch (e) {
-      return Result.failure(ServerFailure(message: e.toString()));
-    }
-  }
-
-  @override
-  Future<Result<void>> toggleFavorite(
-    String uid,
-    Map<String, dynamic> meal,
-  ) async {
-    try {
-      final currentResult = await getPreferences(uid);
-      final current = currentResult.isSuccess
-          ? currentResult.value
-          : const UserPreferences();
-      final mealId = meal['id'];
-      final exists = current.favoriteMeals.any((m) => m['id'] == mealId);
-      final updatedFavorites = exists
-          ? current.favoriteMeals.where((m) => m['id'] != mealId).toList()
-          : [...current.favoriteMeals, meal];
-      final updated = current.copyWith(favoriteMeals: updatedFavorites);
-      return savePreferences(uid, updated);
-    } catch (e) {
-      return Result.failure(ServerFailure(message: e.toString()));
-    }
-  }
-
-  @override
-  Future<Result<List<Map<String, dynamic>>>> getFavorites(String uid) async {
-    try {
-      final prefsResult = await getPreferences(uid);
-      if (prefsResult.isFailure) {
-        return Result.failure(prefsResult.failure);
-      }
-      return Result.success(prefsResult.value.favoriteMeals);
+      await _firebaseDataSource.deleteDocument(
+        AppConfig.preferencesCollection,
+        uid,
+      );
+      return const Result.success(null);
+    } on ServerException catch (e) {
+      return Result.failure(ServerFailure(message: e.message));
     } catch (e) {
       return Result.failure(ServerFailure(message: e.toString()));
     }

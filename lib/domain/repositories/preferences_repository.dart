@@ -61,8 +61,5 @@ abstract class PreferencesRepository {
     double? waterGoal,
     int? stepsGoal,
   });
-  Future<Result<void>> addRecentSearch(String uid, String query);
-  Future<Result<void>> clearRecentSearches(String uid);
-  Future<Result<void>> toggleFavorite(String uid, Map<String, dynamic> meal);
-  Future<Result<List<Map<String, dynamic>>>> getFavorites(String uid);
+  Future<Result<void>> deletePreferences(String uid);
 }
